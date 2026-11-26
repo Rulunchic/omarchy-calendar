@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the Google Calendar bar cache every 2 minutes
+
+[Timer]
+OnStartupSec=30s
+OnUnitActiveSec=2min
+AccuracySec=10s
+Unit=omarchy-calendar-sync.service
+
+[Install]
+WantedBy=timers.target

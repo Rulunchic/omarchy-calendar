@@ -1,0 +1,11 @@
+[Unit]
+Description=Check ongoing calendar reminders without network requests
+
+[Timer]
+OnStartupSec=20s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=omarchy-calendar-reminders.service
+
+[Install]
+WantedBy=timers.target

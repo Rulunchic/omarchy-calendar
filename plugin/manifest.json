@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "id": "bobol.calendar",
+  "name": "Google Calendar",
+  "version": "1.0.0",
+  "author": "bobol",
+  "license": "MIT",
+  "description": "Current Google Calendar event with its end time, plus what comes next. Reads the JSON cache written by omarchy-calendar-sync.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Calendar.qml"
+  },
+  "barWidget": {
+    "displayName": "Calendar",
+    "description": "Current event and the next one; click for a week grid",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaultSection": "center",
+    "defaults": {
+      "showNext": true,
+      "maxTitle": 18,
+      "icon": "󰃭",
+      "staleMinutes": 20,
+      "maxWidth": 420,
+      "weekStartDay": 0,
+      "startHour": 7,
+      "endHour": 24
+    },
+    "schema": [
+      {
+        "key": "showNext",
+        "type": "boolean",
+        "label": "Show the next event after the current one",
+        "defaultValue": true
+      },
+      {
+        "key": "maxTitle",
+        "type": "integer",
+        "label": "Max title length (characters)",
+        "min": 6,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 18
+      },
+      {
+        "key": "icon",
+        "type": "string",
+        "label": "Leading glyph (empty to hide)",
+        "defaultValue": "󰃭"
+      },
+      {
+        "key": "staleMinutes",
+        "type": "integer",
+        "label": "Warn when data is older than N minutes",
+        "min": 5,
+        "max": 240,
+        "step": 5,
+        "defaultValue": 20
+      },
+      {
+        "key": "maxWidth",
+        "type": "integer",
+        "label": "Max pill width (px)",
+        "min": 120,
+        "max": 900,
+        "step": 20,
+        "defaultValue": 420
+      },
+      {
+        "key": "weekStartDay",
+        "type": "integer",
+        "label": "First day of the week (0=Sunday, 1=Monday)",
+        "min": 0,
+        "max": 6,
+        "step": 1,
+        "defaultValue": 0
+      },
+      {
+        "key": "startHour",
+        "type": "integer",
+        "label": "Visible day start hour",
+        "min": 0,
+        "max": 23,
+        "step": 1,
+        "defaultValue": 7
+      },
+      {
+        "key": "endHour",
+        "type": "integer",
+        "label": "Visible day end hour",
+        "min": 1,
+        "max": 24,
+        "step": 1,
+        "defaultValue": 23
+      }
+    ]
+  }
+}

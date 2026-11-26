@@ -1,0 +1,26 @@
+{
+  "calendarId": "primary",
+  "accountKey": "main",
+  "timezone": "Asia/Novosibirsk",
+  "daysBack": 42,
+  "daysAhead": 7,
+  "maxResults": 2500,
+  "notifications": {
+    "enabled": true,
+    "leadMinutes": 30,
+    "skipTitles": [
+      "Завтрак",
+      "Обед",
+      "Ужин",
+      "Душ"
+    ],
+    "notifyAllDay": false,
+    "allDayHour": 9,
+    "ongoingEnabled": true,
+    "ongoingIntervalMinutes": 10,
+    "ongoingSkipTitles": [],
+    "popupSeconds": 30,
+    "ongoingAtStart": true,
+    "persistent": true
+  }
+}

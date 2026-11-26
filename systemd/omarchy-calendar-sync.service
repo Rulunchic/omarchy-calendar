@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync Google Calendar into the Omarchy bar cache
+Documentation=file:///home/bobol/.config/omarchy-calendar/config.json
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-calendar-sync
+# The bar widget is the only consumer; there is nothing to keep alive.
+RemainAfterExit=no

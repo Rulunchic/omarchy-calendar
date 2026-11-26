@@ -1,0 +1,6 @@
+[Unit]
+Description=Remind about ongoing calendar events every ten minutes
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-calendar-sync --reminders-only

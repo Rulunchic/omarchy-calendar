@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Omarchy calendar bridge.
+
+Pulls Google Calendar events into a small JSON cache that the Omarchy bar
+widget (bobol.calendar) reads, and fires a desktop notification a configurable
+number of minutes before an event starts.
+
+Credentials are reused from the existing Google Calendar MCP setup:
+  ~/.config/gcal/credentials.json        OAuth client (installed app)
+  ~/.config/google-calendar-mcp/tokens.json   refresh token per account
+Both are read-only here; access tokens are cached separately.
+
+Usage:
+  omarchy-calendar-sync              # refresh cache + notify
+  omarchy-calendar-sync --no-notify  # refresh cache only
+  omarchy-calendar-sync --print      # print the cache to stdout
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.path.join(
+    os.environ.get("OMARCHY_CALENDAR_CONFIG", os.path.join(HOME, ".config/omarchy-calendar/config.json"))
+)
+CACHE_DIR = os.path.join(HOME, ".cache/omarchy-calendar")
+CACHE_PATH = os.path.join(CACHE_DIR, "events.json")
+STATE_DIR = os.path.join(HOME, ".local/state/omarchy-calendar")
+STATE_PATH = os.path.join(STATE_DIR, "notified.json")
+TOKEN_CACHE = os.path.join(CACHE_DIR, "token.json")
+LOG_PATH = os.path.join(CACHE_DIR, "sync.log")
+
+DEFAULTS = {
+    "calendarId": "primary",
+    "credentialsPath": "~/.config/gcal/credentials.json",
+    "tokensPath": "~/.config/google-calendar-mcp/tokens.json",
+    "accountKey": "normal",
+    "timezone": "Asia/Novosibirsk",
+    "daysBack": 42,
+    "daysAhead": 7,
+    "maxResults": 2500,
+    "notifications": {
+        "enabled": True,
+        "leadMinutes": 30,
+        "skipTitles": ["Завтрак", "Обед", "Ужин", "Душ"],
+        "notifyAllDay": False,
+        "allDayHour": 9,
+        "ongoingEnabled": True,
+        "ongoingIntervalMinutes": 10,
+        "ongoingSkipTitles": [],
+    },
+}
+
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+API_ROOT = "https://www.googleapis.com/calendar/v3"
+
+
+# --------------------------------------------------------------------------
+# helpers
+
+
+def log(message: str) -> None:
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 200_000:
+            with open(LOG_PATH, "r+", encoding="utf-8") as handle:
+                keep = handle.readlines()[-200:]
+                handle.seek(0)
+                handle.truncate()
+                handle.writelines(keep)
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+    except OSError:
+        pass
+
+
+def load_json(path: str, default=None):
+    try:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: str, payload) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_config() -> dict:
+    return deep_merge(DEFAULTS, load_json(CONFIG_PATH, {}) or {})
+
+
+def http_json(url: str, data: bytes | None = None, headers: dict | None = None, timeout: int = 20):
+    request = urllib.request.Request(url, data=data, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+# --------------------------------------------------------------------------
+# google auth
+
+
+def access_token(config: dict) -> str:
+    cached = load_json(TOKEN_CACHE, {})
+    if cached.get("access_token") and cached.get("expires_at", 0) > time.time() + 120:
+        return cached["access_token"]
+
+    credentials = load_json(config["credentialsPath"], {}) or {}
+    client = credentials.get("installed") or credentials.get("web") or {}
+    tokens = load_json(config["tokensPath"], {}) or {}
+    account = tokens.get(config.get("accountKey") or "normal") or {}
+    refresh_token = account.get("refresh_token")
+    if not refresh_token and len(tokens) == 1:
+        refresh_token = list(tokens.values())[0].get("refresh_token")
+    if not client.get("client_id") or not refresh_token:
+        raise RuntimeError(
+            "нет OAuth-данных: проверь credentialsPath/tokensPath в " + CONFIG_PATH
+        )
+
+    body = urllib.parse.urlencode(
+        {
+            "client_id": client["client_id"],
+            "client_secret": client.get("client_secret", ""),
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+    ).encode()
+    try:
+        payload = http_json(TOKEN_URL, body, {"Content-Type": "application/x-www-form-urlencoded"})
+    except urllib.error.HTTPError as error:
+        # Report the OAuth code only; never log credentials or token bodies.
+        try: reason = json.loads(error.read()).get("error", "oauth_error")
+        except (ValueError, OSError): reason = "oauth_error"
+        raise RuntimeError(f"Google OAuth: {reason}; требуется повторное подключение Google Calendar") from None
+    token = payload["access_token"]
+    write_json(
+        TOKEN_CACHE,
+        {
+            "access_token": token,
+            "expires_at": time.time() + int(payload.get("expires_in", 3600)),
+            "refreshed": datetime.now().isoformat(timespec="seconds"),
+        },
+    )
+    return token
+
+
+# --------------------------------------------------------------------------
+# events
+
+
+def parse_event(raw: dict, tzinfo) -> dict | None:
+    if raw.get("status") == "cancelled":
+        return None
+    start_raw = raw.get("start") or {}
+    end_raw = raw.get("end") or {}
+    all_day = "date" in start_raw
+    if all_day:
+        day = datetime.fromisoformat(start_raw["date"]).replace(tzinfo=tzinfo)
+        end_day_raw = end_raw.get("date")
+        end_day = (
+            datetime.fromisoformat(end_day_raw).replace(tzinfo=tzinfo)
+            if end_day_raw
+            else day + timedelta(days=1)
+        )
+        start_dt, end_dt = day, end_day
+    else:
+        start_dt = datetime.fromisoformat(start_raw.get("dateTime", "")).astimezone(tzinfo)
+        end_dt = datetime.fromisoformat(end_raw.get("dateTime", "")).astimezone(tzinfo)
+    return {
+        "id": raw.get("id", ""),
+        "summary": (raw.get("summary") or "(без названия)").strip(),
+        "startMs": int(start_dt.timestamp() * 1000),
+        "endMs": int(end_dt.timestamp() * 1000),
+        "start": start_dt.isoformat(timespec="minutes"),
+        "end": end_dt.isoformat(timespec="minutes"),
+        "allDay": all_day,
+        "location": (raw.get("location") or "").strip(),
+        "htmlLink": raw.get("htmlLink", ""),
+        "recurring": bool(raw.get("recurringEventId")),
+        # Google's event colour (1-11, see Color.scheme) and whether the
+        # event is marked "free"; the week popup paints blocks with both.
+        "colorId": str(raw.get("colorId") or ""),
+        "free": raw.get("transparency") == "transparent",
+    }
+
+
+def fetch_events(config: dict, now: datetime) -> tuple[list[dict], int, int]:
+    """Окно сборки: события + границы окна в мс (для склейки с историей)."""
+    token = access_token(config)
+    # The window is deliberately lopsided: history is what makes the week popup
+    # able to walk backwards, and the bar itself only ever looks a few hours
+    # ahead. daysBack/daysAhead are what the panel shows as its cache range.
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
+        days=int(config["daysBack"])
+    )
+    end = now + timedelta(days=int(config["daysAhead"]))
+    base = f"{API_ROOT}/calendars/{urllib.parse.quote(config['calendarId'], safe='')}/events"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    events: list[dict] = []
+    page_token = None
+    pages = 0
+    while True:
+        params = {
+            "timeMin": start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timeMax": end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": int(config["maxResults"]),
+            "timeZone": config["timezone"],
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        payload = http_json(f"{base}?{urllib.parse.urlencode(params)}", headers=headers)
+        pages += 1
+        for raw in payload.get("items", []):
+            parsed = parse_event(raw, now.tzinfo)
+            if parsed:
+                events.append(parsed)
+        page_token = payload.get("nextPageToken")
+        # 40 страниц по 2500 событий — потолок на случай зацикливания API.
+        if not page_token or pages >= 40:
+            break
+
+    events.sort(key=lambda item: (item["startMs"], item["endMs"]))
+    return events, int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def merge_history(previous: list[dict], fresh: list[dict], window_start_ms: int) -> list[dict]:
+    """Свежие события окна плюс история: всё, что уже выпало из окна, остаётся.
+
+    Так кэш не теряет прошлое, когда окно сборки отъезжает вперёд: недельные
+    обзоры и окно недели в баре листаются назад сколько угодно. Удалённое или
+    перенесённое событие внутри окна исчезает/заменяется свежей версией.
+    """
+    fresh_ids = {str(item.get("id") or "") for item in fresh}
+    keep = []
+    for item in previous:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id") or "") in fresh_ids:
+            continue
+        if int(item.get("endMs") or 0) <= window_start_ms:
+            keep.append(item)
+    merged = keep + fresh
+    merged.sort(key=lambda item: (item["startMs"], item["endMs"]))
+    return merged
+
+
+# --------------------------------------------------------------------------
+# notifications
+
+
+def notify(title: str, body: str, link: str = "") -> bool:
+    options = load_config().get("notifications", {})
+    persistent = bool(options.get("persistent", False))
+    # Omarchy only disables expiry for critical notifications; timeout=0
+    # with normal urgency still falls back to its eight-second timer.
+    duration_ms = 0 if persistent else max(8, min(30, int(options.get("popupSeconds", 30)))) * 1000
+    command = ["omarchy-notification-send", "--app-name", "Google Calendar",
+               "-u", "critical" if persistent else "normal", "-t", str(duration_ms), "-p", "-g", "\U000f038d", title, body]
+    if link:
+        command += ["--exec", "xdg-open", link]
+    try:
+        result = subprocess.run(command, check=False, timeout=15, capture_output=True, text=True)
+        if result.returncode == 0:
+            log(f"notification accepted id={result.stdout.strip()} summary={title}")
+        else:
+            log(f"notification failed code={result.returncode}: {result.stderr.strip()[:300]}")
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
+        log(f"notify failed: {exc}")
+        return False
+
+
+def prune_state(state: dict, now_ms: int) -> dict:
+    cutoff = now_ms - 2 * 86_400_000
+    return {key: value for key, value in state.items() if value > cutoff}
+
+
+def maybe_notify(config: dict, events: list[dict], now: datetime, ongoing_only: bool = False) -> int:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "notifications.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _maybe_notify(config, events, now, ongoing_only)
+
+
+def _maybe_notify(config: dict, events: list[dict], now: datetime, ongoing_only: bool) -> int:
+    options = config["notifications"]
+    if not options.get("enabled", True):
+        return 0
+    lead = int(options.get("leadMinutes", 30)) * 60_000
+    now_ms = int(now.timestamp() * 1000)
+    state = prune_state(load_json(STATE_PATH, {}) or {}, now_ms)
+    skip = {str(item).strip().lower() for item in options.get("skipTitles", [])}
+    ongoing_skip = {str(item).strip().lower() for item in options.get("ongoingSkipTitles", [])}
+    interval = max(1, int(options.get("ongoingIntervalMinutes", 10))) * 60_000
+    first_delay = 0 if options.get("ongoingAtStart", True) else interval
+    sent = 0
+
+    for event in events:
+        start = int(event.get("startMs") or 0)
+        end = int(event.get("endMs") or 0)
+        if (options.get("ongoingEnabled", True) and not event.get("allDay")
+                and start + first_delay <= now_ms < end
+                and event["summary"].lower() not in ongoing_skip):
+            ongoing_key = f"ongoing|{event['id']}|{start}"
+            # Persist actual delivery time, so restarts and sync jobs cannot
+            # send a second notification less than ten minutes later.
+            if now_ms - state.get(ongoing_key, 0) >= interval:
+                remaining = max(1, (end - now_ms + 59_999) // 60_000)
+                end_local = datetime.fromtimestamp(end / 1000).strftime("%H:%M")
+                title = f"Сейчас: {event['summary']}"
+                body = f"Осталось {remaining} мин · до {end_local}"
+                if event.get("location"): body += " · " + event["location"]
+                if notify(title, body, event.get("htmlLink", "")):
+                    state[ongoing_key] = now_ms
+                    sent += 1
+        if ongoing_only:
+            continue
+        if event["summary"].lower() in skip:
+            continue
+        if event["allDay"]:
+            if not options.get("notifyAllDay"):
+                continue
+            hour = int(options.get("allDayHour", 9))
+            start_ms = int(
+                now.replace(hour=hour, minute=0, second=0, microsecond=0).timestamp() * 1000
+            )
+        else:
+            start_ms = event["startMs"]
+        if start_ms <= now_ms or start_ms > now_ms + lead:
+            continue
+
+        key = f"{event['id']}|{event['startMs']}"
+        if state.get(key):
+            continue
+        minutes = max(1, round((start_ms - now_ms) / 60_000))
+        start_local = datetime.fromtimestamp(start_ms / 1000).strftime("%H:%M")
+        end_local = datetime.fromtimestamp(event["endMs"] / 1000).strftime("%H:%M")
+        title = f"Через {minutes} мин: {event['summary']}"
+        body = f"{start_local}–{end_local}" + (f" · {event['location']}" if event["location"] else "")
+        if notify(title, body, event.get("htmlLink", "")):
+            state[key] = now_ms
+            sent += 1
+
+    write_json(STATE_PATH, state)
+    return sent
+
+
+# --------------------------------------------------------------------------
+# main
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Google Calendar into the Omarchy bar cache")
+    parser.add_argument("--no-notify", action="store_true", help="skip desktop notifications")
+    parser.add_argument("--print", dest="print_only", action="store_true", help="print cache as JSON")
+    parser.add_argument("--reminders-only", action="store_true", help="ongoing reminders from the local cache; no API requests")
+    args = parser.parse_args()
+
+    if args.print_only:
+        print(json.dumps(load_json(CACHE_PATH, {}) or {}, ensure_ascii=False, indent=1))
+        return 0
+
+    config = load_config()
+    now = datetime.now().astimezone()
+
+    previous = load_json(CACHE_PATH, {}) or {}
+    if args.reminders_only:
+        if not args.no_notify:
+            sent = maybe_notify(config, previous.get("events") or [], now, ongoing_only=True)
+            if sent: log(f"ongoing reminders={sent}")
+        return 0
+    try:
+        events, window_start, window_end = fetch_events(config, now)
+    except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, KeyError, ValueError) as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        log(f"ERROR {message}")
+        stale = dict(previous)
+        stale.update(
+            {
+                "ok": False,
+                "error": message,
+                "generated": now.isoformat(timespec="seconds"),
+                "generatedMs": int(now.timestamp() * 1000),
+            }
+        )
+        write_json(CACHE_PATH, stale)
+        return 1
+
+    history = merge_history(previous.get("events") or [], events, window_start)
+    payload = {
+        "ok": True,
+        "error": None,
+        "generated": now.isoformat(timespec="seconds"),
+        "generatedMs": int(now.timestamp() * 1000),
+        "timezone": config["timezone"],
+        "calendarId": config["calendarId"],
+        "window": {"startMs": window_start, "endMs": window_end, "daysBack": int(config["daysBack"]), "daysAhead": int(config["daysAhead"])},
+        "events": history,
+    }
+    write_json(CACHE_PATH, payload)
+    sent = 0 if args.no_notify else maybe_notify(config, history, now)
+    log(f"ok window={len(events)} total={len(history)} notified={sent}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
